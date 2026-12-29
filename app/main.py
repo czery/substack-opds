@@ -25,9 +25,11 @@ from .epub import build_digest_epub, build_epub
 REGISTRATION_OPEN = os.environ.get("REGISTRATION_OPEN", "1") == "1"
 INVITE_CODE = os.environ.get("INVITE_CODE", "")
 MAX_FEEDS = 12
-SYNC_INTERVAL_SECONDS = max(60, int(os.environ.get("SYNC_INTERVAL_SECONDS", "900")))
-FEED_CACHE_TTL = max(60, int(os.environ.get("FEED_CACHE_TTL", "900")))
-PREFETCH_POSTS_PER_FEED = max(1, int(os.environ.get("PREFETCH_POSTS_PER_FEED", "15")))
+SYNC_INTERVAL_SECONDS = max(60, int(os.environ.get("SYNC_INTERVAL_SECONDS", "3600")))
+FEED_CACHE_TTL = max(60, int(os.environ.get("FEED_CACHE_TTL", "3600")))
+PREFETCH_POSTS_PER_FEED = max(1, int(os.environ.get("PREFETCH_POSTS_PER_FEED", "10")))
+SYNC_REQUEST_DELAY = max(0.0, float(os.environ.get("SYNC_REQUEST_DELAY", "1.5")))
+SYNC_FEED_DELAY = max(0.0, float(os.environ.get("SYNC_FEED_DELAY", "3.0")))
 OPDS_NAV = "application/atom+xml;profile=opds-catalog;kind=navigation"
 OPDS_ACQ = "application/atom+xml;profile=opds-catalog;kind=acquisition"
 
@@ -318,15 +320,20 @@ async def sync_user(uid: int):
         digest_size = store.get_digest_size(u)
         prefetch_n = max(PREFETCH_POSTS_PER_FEED, digest_size)
         try:
-            for f in store.get_feeds(uid):
-                if not f["enabled"]:
-                    continue
+            enabled_feeds = [f for f in store.get_feeds(uid) if f["enabled"]]
+            stop_all = False
+            for feed_idx, f in enumerate(enabled_feeds):
+                if feed_idx > 0 and SYNC_FEED_DELAY > 0:
+                    await asyncio.sleep(SYNC_FEED_DELAY)
                 try:
                     posts = await get_posts(uid, cookie, f, force=True)
                     feeds_ok += 1
                 except httpx.HTTPStatusError as ex:
                     if ex.response.status_code in (401, 403):
                         st["error"] = f"Substack session expired (HTTP {ex.response.status_code})"
+                        break
+                    if ex.response.status_code == 429:
+                        st["error"] = "Rate limited (HTTP 429), will retry next cycle"
                         break
                     st["error"] = f"Feed '{f['name']}' HTTP {ex.response.status_code}"
                     continue
@@ -336,29 +343,31 @@ async def sync_user(uid: int):
 
                 if not posts:
                     continue
-                sem = asyncio.Semaphore(3)
                 top_ids = [int(p["id"]) for p in posts[:prefetch_n]]
 
-                async def warm_post(pid: int):
-                    async with sem:
-                        try:
-                            await ensure_post_epub(uid, cookie, pid, author_prefix)
-                            return 1
-                        except httpx.HTTPStatusError as ex:
-                            if ex.response.status_code in (401, 403):
-                                raise
-                            return 0
-                        except Exception:
-                            return 0
+                for pid in top_ids:
+                    was_cached = store.read_post_json(uid, pid) is not None
+                    try:
+                        await ensure_post_epub(uid, cookie, pid, author_prefix)
+                        posts_cached += 1
+                    except httpx.HTTPStatusError as ex:
+                        if ex.response.status_code in (401, 403):
+                            st["error"] = "Substack session expired (HTTP 401/403)"
+                            stop_all = True
+                            break
+                        if ex.response.status_code == 429:
+                            st["error"] = "Rate limited (HTTP 429), will retry next cycle"
+                            stop_all = True
+                            break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    else:
+                        if not was_cached and SYNC_REQUEST_DELAY > 0:
+                            await asyncio.sleep(SYNC_REQUEST_DELAY)
 
-                results = await asyncio.gather(*(warm_post(pid) for pid in top_ids), return_exceptions=True)
-                expired = any(
-                    isinstance(r, httpx.HTTPStatusError) and r.response.status_code in (401, 403)
-                    for r in results
-                )
-                posts_cached += sum(r for r in results if isinstance(r, int))
-                if expired:
-                    st["error"] = "Substack session expired (HTTP 401/403)"
+                if stop_all:
                     break
 
                 date_str = today_str()
@@ -371,10 +380,13 @@ async def sync_user(uid: int):
                     except HTTPException as ex:
                         if ex.status_code in (401, 403):
                             st["error"] = "Substack session expired"
+                            stop_all = True
                             break
                         print(f"[sync] digest uid={uid} feed={f['key']} mode={mode} HTTP {ex.status_code}", flush=True)
                     except Exception as ex:
                         print(f"[sync] digest uid={uid} feed={f['key']} mode={mode} failed: {type(ex).__name__}: {ex}", flush=True)
+                if stop_all:
+                    break
             store.purge_expired_digests(uid)
             st["last_sync_at"] = time.time()
             st["posts_cached"] = posts_cached
@@ -513,10 +525,15 @@ def digest_card(u) -> str:
         status_text = "not synced yet in this session"
     if st.get("error"):
         status_text += f" · error: {st['error']}"
-    mins = max(1, SYNC_INTERVAL_SECONDS // 60)
+    if SYNC_INTERVAL_SECONDS % 3600 == 0:
+        hours = SYNC_INTERVAL_SECONDS // 3600
+        interval_label = "every 1 hour" if hours == 1 else f"every {hours} hours"
+    else:
+        mins = max(1, SYNC_INTERVAL_SECONDS // 60)
+        interval_label = f"every {mins} min"
     dsize = store.get_digest_size(u)
     return f"""<div class=card><h2>Digest &amp; Background Sync</h2>
-<p class=mut>The server pre-fetches feeds, articles, and daily multi-chapter digests (with images and text-only, kept for {store.DIGEST_RETENTION_DAYS} days) every {mins} min so your reader opens everything instantly.</p>
+<p class=mut>The server pre-fetches feeds, articles, and daily multi-chapter digests (with images and text-only, kept for {store.DIGEST_RETENTION_DAYS} days) {interval_label} so your reader opens everything instantly.</p>
 <p class=mut><strong>Status:</strong> {esc(status_text)}</p>
 <form method=post action=/sync style=margin-bottom:14px><button class=sec>Sync now</button></form>
 <form method=post action=/digest>

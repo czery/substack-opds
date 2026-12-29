@@ -136,6 +136,7 @@ class DigestAndCacheTest(unittest.TestCase):
             "DISABLE_BACKGROUND_SYNC": "1",
             "SYNC_REQUEST_DELAY": "0",
             "SYNC_FEED_DELAY": "0",
+            "FEED_PAGE_DELAY": "0",
         })
         self.env.start()
         from app import epub as epub_mod
@@ -211,8 +212,8 @@ class DigestAndCacheTest(unittest.TestCase):
         with patch.object(self.main.substack, "SubstackClient", FakeSubstackClient), \
              patch.object(self.epub, "_fetch_img", _fake_fetch_img):
             with TestClient(self.main.app) as client:
-                self.assertEqual(self.main.SYNC_INTERVAL_SECONDS, 3600)
-                self.assertEqual(self.main.FEED_CACHE_TTL, 3600)
+                self.assertEqual(self.main.SYNC_INTERVAL_SECONDS, 21600)
+                self.assertEqual(self.main.FEED_CACHE_TTL, 21600)
                 self.assertEqual(client.get("/healthz").json(), {"ok": True})
 
                 root = client.get(f"/o/{tok}/")

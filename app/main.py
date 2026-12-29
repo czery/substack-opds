@@ -25,11 +25,11 @@ from .epub import build_digest_epub, build_epub
 REGISTRATION_OPEN = os.environ.get("REGISTRATION_OPEN", "1") == "1"
 INVITE_CODE = os.environ.get("INVITE_CODE", "")
 MAX_FEEDS = 12
-SYNC_INTERVAL_SECONDS = max(60, int(os.environ.get("SYNC_INTERVAL_SECONDS", "3600")))
-FEED_CACHE_TTL = max(60, int(os.environ.get("FEED_CACHE_TTL", "3600")))
+SYNC_INTERVAL_SECONDS = max(60, int(os.environ.get("SYNC_INTERVAL_SECONDS", "21600")))
+FEED_CACHE_TTL = max(60, int(os.environ.get("FEED_CACHE_TTL", "21600")))
 PREFETCH_POSTS_PER_FEED = max(1, int(os.environ.get("PREFETCH_POSTS_PER_FEED", "10")))
-SYNC_REQUEST_DELAY = max(0.0, float(os.environ.get("SYNC_REQUEST_DELAY", "1.5")))
-SYNC_FEED_DELAY = max(0.0, float(os.environ.get("SYNC_FEED_DELAY", "3.0")))
+SYNC_REQUEST_DELAY = max(0.0, float(os.environ.get("SYNC_REQUEST_DELAY", "5.0")))
+SYNC_FEED_DELAY = max(0.0, float(os.environ.get("SYNC_FEED_DELAY", "8.0")))
 OPDS_NAV = "application/atom+xml;profile=opds-catalog;kind=navigation"
 OPDS_ACQ = "application/atom+xml;profile=opds-catalog;kind=acquisition"
 
@@ -271,21 +271,21 @@ async def ensure_digest(
             cookie = store.get_cookie(uid)
         if not cookie:
             raise HTTPException(409, "No Substack connection")
-        sem = asyncio.Semaphore(3)
-
-        async def fetch_one(pid: int):
-            async with sem:
-                try:
-                    return await get_post_data(uid, cookie, pid)
-                except httpx.HTTPStatusError as ex:
-                    if ex.response.status_code in (401, 403):
-                        raise
-                    return None
-                except httpx.HTTPError:
-                    return None
-
-        fetched = await asyncio.gather(*(fetch_one(pid) for pid in post_ids))
-        full_posts = [p for p in fetched if isinstance(p, dict)]
+        full_posts: list[dict] = []
+        for pid in post_ids:
+            was_cached = store.read_post_json(uid, pid) is not None
+            try:
+                post = await get_post_data(uid, cookie, pid)
+                full_posts.append(post)
+            except httpx.HTTPStatusError as ex:
+                if ex.response.status_code in (401, 403, 429):
+                    raise
+                continue
+            except httpx.HTTPError:
+                continue
+            else:
+                if not was_cached and SYNC_REQUEST_DELAY > 0:
+                    await asyncio.sleep(SYNC_REQUEST_DELAY)
         if not full_posts:
             raise HTTPException(502, "Could not fetch articles for digest")
         data = await build_digest_epub(

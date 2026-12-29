@@ -5,6 +5,8 @@ The default feed paths (DEFAULT_FEEDS), LOGIN_URL and POST_URL live at the top o
 this file (find new ones in the browser: DevTools > Network on substack.com).
 The feed and post endpoints were verified against a real account on 2026-10-18.
 """
+import asyncio
+import os
 import re
 import time
 from urllib.parse import quote, urlsplit
@@ -23,6 +25,7 @@ MAX_PAGES = 15  # maximum number of requests per catalog
 TIME_BUDGET = 12.0  # seconds; after that the server responds with what it has collected so far
 MAX_LIMIT = 100
 DEFAULT_LIMIT = 30
+FEED_PAGE_DELAY = max(0.0, float(os.environ.get("FEED_PAGE_DELAY", "1.0")))
 
 # Default catalogs. Each user can change them in the dashboard.
 # Two response formats are detected automatically:
@@ -150,7 +153,9 @@ class SubstackClient:
         cursor = None
         sep = "&" if "?" in path else "?"
         deadline = time.monotonic() + TIME_BUDGET
-        for _ in range(MAX_PAGES):
+        for page_idx in range(MAX_PAGES):
+            if page_idx > 0 and FEED_PAGE_DELAY > 0:
+                await asyncio.sleep(FEED_PAGE_DELAY)
             url = BASE + path + (f"{sep}cursor={quote(cursor, safe='')}" if cursor else "")
             r = await self.http.get(url)
             r.raise_for_status()

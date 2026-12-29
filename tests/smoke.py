@@ -115,9 +115,10 @@ def main():
     print("extension download ok")
 
     root = c.get(f"/o/{opds}/").text
-    assert root.count("<entry>") == 4, root
+    assert root.count("<entry>") == 5 and "Digests (Last 7 Days)" in root, root
     latest = c.get(f"/o/{opds}/feed/latest").text
     assert "42-ueber-aerger-oel.epub" in latest and "Testletter" in latest, latest
+    assert "Digest: Latest" in latest and "[Digest · Text]" not in latest, latest
     paid = c.get(f"/o/{opds}/feed/paid").text
     assert "42-ueber-aerger-oel.epub" in paid and "🔒" in paid, paid
     saved = c.get(f"/o/{opds}/feed/saved").text
@@ -147,7 +148,7 @@ def main():
     assert "Catalogs saved" in r.text, r.text[:800]
     assert n_entries(c.get(f"/o/{opds}/feed/for-you").text) == 1  # limit works (page 2 is not fetched)
     root = c.get(f"/o/{opds}/").text
-    assert root.count("<entry>") == 5 and "Meine Liste" in root, root
+    assert root.count("<entry>") == 6 and "Meine Liste" in root, root
     custom = re.search(r"feed/(f[0-9a-f]{6})", root).group(1)
     assert "42-ueber" in c.get(f"/o/{opds}/feed/{custom}").text
     print("catalogs configurable: limit, new catalog ok")
@@ -159,10 +160,10 @@ def main():
     print("foreign hosts and invalid paths rejected")
 
     r = c.post("/feeds", data=form(enabled=["latest", "for-you", "paid"]))
-    assert c.get(f"/o/{opds}/").text.count("<entry>") == 3
+    assert c.get(f"/o/{opds}/").text.count("<entry>") == 4
     assert c.get(f"/o/{opds}/feed/saved").status_code == 404  # disabled
     c.post("/feeds/reset")
-    assert c.get(f"/o/{opds}/").text.count("<entry>") == 4
+    assert c.get(f"/o/{opds}/").text.count("<entry>") == 5
     assert n_entries(c.get(f"/o/{opds}/feed/for-you").text) == 2  # defaults again (30 -> pages through)
     print("disable and reset ok")
 
@@ -177,6 +178,17 @@ def main():
     im = Image.open(io.BytesIO(z.read("EPUB/images/img1.jpg")))
     assert im.mode == "L" and im.width <= 700
     print("EPUB ok:", len(r.content), "bytes,", im.size, im.mode)
+
+    # Daily multi-chapter digest (with images, reuses cached post_42.json)
+    ddigest = c.get(f"/o/{opds}/digest/latest.epub")
+    assert ddigest.status_code == 200 and ddigest.headers["content-type"] == "application/epub+zip"
+    zf_digest = zipfile.ZipFile(io.BytesIO(ddigest.content))
+    assert any(n.endswith("intro.xhtml") for n in zf_digest.namelist())
+    assert any(n.endswith("ch_01_42.xhtml") for n in zf_digest.namelist())
+    assert any(n.endswith("images/ch01_img1.jpg") for n in zf_digest.namelist())
+    digests_xml = c.get(f"/o/{opds}/digests").text
+    assert "Latest Digest (" in digests_xml and "[Digest · Text]" not in digests_xml, digests_xml
+    print("daily digest ok:", len(ddigest.content), "bytes")
 
     c.post("/prefix", data={"prefix": "Substack-"})
     assert "Substack-" in c.get("/").text

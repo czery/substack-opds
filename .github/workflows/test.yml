@@ -13,3 +13,4 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: DATA_DIR=$(mktemp -d) HTTPS_ONLY=0 python tests/smoke.py
+      - run: DATA_DIR=$(mktemp -d) HTTPS_ONLY=0 python -m unittest discover -s tests -v

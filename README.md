@@ -4,7 +4,7 @@ Multi-user server that exposes Substack articles (Latest, For you, Saved, Paid) 
 
 ![Dashboard](docs/dashboard.png)
 
-**Features:** multi-user with registration (optionally invite-only) · automatic cookie sync via Chrome and Firefox extension · configurable catalogs and article counts · EPUBs optimized for e-ink · optional author prefix for sorting · per-user encrypted storage
+**Features:** multi-user with registration (optionally invite-only) · automatic cookie sync via Chrome and Firefox extension · configurable catalogs and article counts · EPUBs optimized for e-ink · daily multi-chapter digests (with images & text-only, kept for 7 days) · background pre-warming with persistent disk cache · optional author prefix for sorting · per-user encrypted storage
 
 **Note:** Substack has no official API. The endpoints in `app/substack.py` are unofficial. They were verified against a real account, but may change at any time. If they break, all paths can be adjusted in that one place. Catalogs and the number of articles per catalog are configurable per user in the web dashboard.
 
@@ -68,8 +68,9 @@ The web interface is where each user manages their own account. Everything is pe
   - change the Substack feed path (only `/api/...` paths or `https://substack.com/api/...` URLs are accepted),
   - disable it or add your own catalogs,
   - reset everything to the defaults.
-- **Author prefix:** Optional text (max. 30 characters, e.g. `Substack - `) put in front of every author name. In the EPUB the author becomes `Prefix Lastname, Firstname` (e.g. `Substack - Hielscher, Matze`) and is also used as sort key, so readers that sort by author list all articles together. The OPDS feed shows `Prefix Firstname Lastname`. Changing it clears your cached EPUBs, so articles are rebuilt on the next download.
-  Changes apply to the OPDS feed right away (feeds are cached for up to 2 minutes).
+- **Author prefix:** Optional text (max. 30 characters, e.g. `Substack - `) put in front of every author name. In the EPUB the author becomes `Prefix Lastname, Firstname` (e.g. `Substack - Hielscher, Matze`) and is also used as sort key, so readers that sort by author list all articles together. The OPDS feed shows `Prefix Firstname Lastname`. Changing it clears your cached EPUBs (while keeping cached article JSON), so articles and digests are rebuilt on the next download.
+- **Digest & Background Sync:** The server periodically refreshes enabled feeds, article JSON, individual EPUBs, and daily multi-chapter digest EPUBs (both **Images** and **Text-only** variants, kept for 7 days) with polite request pacing to avoid Substack rate limits. From the dashboard you can configure **Articles per digest** (1–30, default 10) and trigger **Sync now**. In OPDS, browse **Digests (Last 7 Days)** at the root or grab today's digest entries at the top of any feed.
+  Optional environment variables (`SYNC_INTERVAL_SECONDS`, `FEED_CACHE_TTL`, `DIGEST_RETENTION_DAYS`, `PREFETCH_POSTS_PER_FEED`, `SYNC_REQUEST_DELAY`, `SYNC_FEED_DELAY`, `FEED_PAGE_DELAY`, `DISABLE_BACKGROUND_SYNC`) are documented in `.env.example`.
 - **Delete account:** Removes your user, cookie, settings and cached EPUBs from the server.
 
 ## Set up your reader

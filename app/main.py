@@ -115,6 +115,7 @@ async def lifespan(_app: FastAPI):
             await asyncio.gather(*_bg_tasks, return_exceptions=True)
 
 
+store.init()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.add_middleware(
     SessionMiddleware,

@@ -38,6 +38,7 @@ _attempts: dict = {}
 _user_sync_locks: dict[int, asyncio.Lock] = {}
 _digest_locks: dict[tuple[int, str, str, str], asyncio.Lock] = {}
 _inflight_feeds: set[tuple[int, str]] = set()
+_inflight_digests: set[tuple[int, str, str]] = set()
 _sync_status: dict[int, dict] = {}
 _bg_tasks: set[asyncio.Task] = set()
 _last_purge_at: float = 0.0
@@ -230,8 +231,8 @@ async def get_post_data(uid: int, cookie: str, pid: int) -> dict:
     return post
 
 
-def digest_signature(post_ids: list[int], author_prefix: str, mode: str) -> str:
-    raw = f"{mode}:{author_prefix}:" + ",".join(str(i) for i in post_ids)
+def digest_signature(post_ids: list[int], author_prefix: str) -> str:
+    raw = f"{author_prefix}:" + ",".join(str(i) for i in post_ids)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -244,13 +245,36 @@ async def ensure_post_epub(uid: int, cookie: str, pid: int, author_prefix: str) 
     return path
 
 
+def _schedule_digest_rebuild(uid: int, feed: dict, posts: list[dict], date_str: str):
+    inflight_key = (uid, feed["key"], date_str)
+    if inflight_key in _inflight_digests:
+        return
+
+    async def _rebuild():
+        _inflight_digests.add(inflight_key)
+        try:
+            u = store.get_user(uid)
+            cookie = store.get_cookie(uid)
+            if not u or not cookie:
+                return
+            await ensure_digest(u, feed, posts, date_str=date_str, cookie=cookie, interactive=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            print(f"[sync] digest rebuild uid={uid} feed={feed['key']} failed: {type(ex).__name__}: {ex}", flush=True)
+        finally:
+            _inflight_digests.discard(inflight_key)
+
+    _track_task(asyncio.create_task(_rebuild()))
+
+
 async def ensure_digest(
     u,
     feed: dict,
     posts: list[dict],
-    mode: str,
     date_str: str | None = None,
     cookie: str | None = None,
+    interactive: bool = False,
 ) -> str:
     uid = u["id"]
     author_prefix = u["author_prefix"] or ""
@@ -260,11 +284,16 @@ async def ensure_digest(
     if not subset:
         raise HTTPException(404, "No articles available for digest")
     post_ids = [int(p["id"]) for p in subset]
-    sig = digest_signature(post_ids, author_prefix, mode)
-    path = store.digest_cache_path(uid, feed["key"], mode, date_str, sig)
+    sig = digest_signature(post_ids, author_prefix)
+    path = store.digest_cache_path(uid, feed["key"], date_str, sig)
     if os.path.exists(path):
         return path
-    lock = _digest_lock(uid, feed["key"], f"{mode}:{date_str}", sig)
+    if interactive:
+        existing = store.find_daily_digest(uid, feed["key"], date_str)
+        if existing:
+            _schedule_digest_rebuild(uid, feed, posts, date_str)
+            return existing
+    lock = _digest_lock(uid, feed["key"], date_str, sig)
     async with lock:
         if os.path.exists(path):
             return path
@@ -272,32 +301,48 @@ async def ensure_digest(
             cookie = store.get_cookie(uid)
         if not cookie:
             raise HTTPException(409, "No Substack connection")
-        full_posts: list[dict] = []
-        for pid in post_ids:
-            was_cached = store.read_post_json(uid, pid) is not None
-            try:
-                post = await get_post_data(uid, cookie, pid)
-                full_posts.append(post)
-            except httpx.HTTPStatusError as ex:
-                if ex.response.status_code in (401, 403, 429):
-                    raise
-                continue
-            except httpx.HTTPError:
-                continue
-            else:
-                if not was_cached and SYNC_REQUEST_DELAY > 0:
-                    await asyncio.sleep(SYNC_REQUEST_DELAY)
+        if interactive:
+            sem = asyncio.Semaphore(4)
+
+            async def fetch_one(pid: int):
+                async with sem:
+                    try:
+                        return await get_post_data(uid, cookie, pid)
+                    except httpx.HTTPStatusError as ex:
+                        if ex.response.status_code in (401, 403, 429):
+                            raise
+                        return None
+                    except httpx.HTTPError:
+                        return None
+
+            fetched = await asyncio.gather(*(fetch_one(pid) for pid in post_ids))
+            full_posts = [p for p in fetched if isinstance(p, dict)]
+        else:
+            full_posts = []
+            for pid in post_ids:
+                was_cached = store.read_post_json(uid, pid) is not None
+                try:
+                    post = await get_post_data(uid, cookie, pid)
+                    full_posts.append(post)
+                except httpx.HTTPStatusError as ex:
+                    if ex.response.status_code in (401, 403, 429):
+                        raise
+                    continue
+                except httpx.HTTPError:
+                    continue
+                else:
+                    if not was_cached and SYNC_REQUEST_DELAY > 0:
+                        await asyncio.sleep(SYNC_REQUEST_DELAY)
         if not full_posts:
             raise HTTPException(502, "Could not fetch articles for digest")
         data = await build_digest_epub(
             feed["name"],
             full_posts,
             author_prefix=author_prefix,
-            include_images=(mode == "full"),
             date_label=date_str,
         )
         _write_bytes_atomic(path, data)
-        store.cleanup_old_digests(uid, feed["key"], mode, date_str, path)
+        store.cleanup_old_digests(uid, feed["key"], date_str, path)
     return path
 
 
@@ -372,22 +417,21 @@ async def sync_user(uid: int):
                     break
 
                 date_str = today_str()
-                for mode in ("full", "text"):
-                    try:
-                        await ensure_digest(u, f, posts, mode, date_str=date_str, cookie=cookie)
-                        digests_built += 1
-                    except asyncio.CancelledError:
-                        raise
-                    except HTTPException as ex:
-                        if ex.status_code in (401, 403):
-                            st["error"] = "Substack session expired"
-                            stop_all = True
-                            break
-                        print(f"[sync] digest uid={uid} feed={f['key']} mode={mode} HTTP {ex.status_code}", flush=True)
-                    except Exception as ex:
-                        print(f"[sync] digest uid={uid} feed={f['key']} mode={mode} failed: {type(ex).__name__}: {ex}", flush=True)
-                if stop_all:
-                    break
+                try:
+                    await ensure_digest(u, f, posts, date_str=date_str, cookie=cookie, interactive=False)
+                    digests_built += 1
+                except asyncio.CancelledError:
+                    raise
+                except HTTPException as ex:
+                    if ex.status_code in (401, 403):
+                        st["error"] = "Substack session expired"
+                        break
+                    if ex.status_code == 429:
+                        st["error"] = "Rate limited (HTTP 429), will retry next cycle"
+                        break
+                    print(f"[sync] digest uid={uid} feed={f['key']} HTTP {ex.status_code}", flush=True)
+                except Exception as ex:
+                    print(f"[sync] digest uid={uid} feed={f['key']} failed: {type(ex).__name__}: {ex}", flush=True)
             store.purge_expired_digests(uid)
             st["last_sync_at"] = time.time()
             st["posts_cached"] = posts_cached
@@ -534,7 +578,7 @@ def digest_card(u) -> str:
         interval_label = f"every {mins} min"
     dsize = store.get_digest_size(u)
     return f"""<div class=card><h2>Digest &amp; Background Sync</h2>
-<p class=mut>The server pre-fetches feeds, articles, and daily multi-chapter digests (with images and text-only, kept for {store.DIGEST_RETENTION_DAYS} days) {interval_label} so your reader opens everything instantly.</p>
+<p class=mut>The server pre-fetches feeds, articles, and daily multi-chapter digests (kept for {store.DIGEST_RETENTION_DAYS} days) {interval_label} so your reader opens everything instantly.</p>
 <p class=mut><strong>Status:</strong> {esc(status_text)}</p>
 <form method=post action=/sync style=margin-bottom:14px><button class=sec>Sync now</button></form>
 <form method=post action=/digest>
@@ -856,19 +900,18 @@ async def opds_digests(token: str, request: Request):
     entries: list[str] = []
     for d in store.list_daily_digests(u["id"]):
         fname = feed_names.get(d["key"], d["key"])
-        label = "Digest · Images" if d["mode"] == "full" else "Digest · Text"
-        entry_title = f"[{label}] {fname} ({d['date']})"
+        entry_title = f"{fname} Digest ({d['date']})"
         size_kb = max(1, d["size"] // 1024)
         updated = datetime.fromtimestamp(d["mtime"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         summary_text = f"{fname} · {d['date']} · {size_kb} KB"
         entries.append(
             f"<entry><title>{esc(entry_title)}</title>"
-            f"<id>urn:substack-digest:{esc(d['key'])}:{d['mode']}:{d['date']}:{d['sig']}</id>"
+            f"<id>urn:substack-digest:{esc(d['key'])}:{d['date']}:{d['sig']}</id>"
             f"<updated>{updated}</updated>"
             f"<author><name>{esc(author_prefix + 'Substack Digest')}</name></author>"
             f"<summary>{esc(summary_text)}</summary>"
             f'<link rel="http://opds-spec.org/acquisition" '
-            f'href="{esc(b)}/digest/{esc(d["key"])}/{d["mode"]}/{d["date"]}.epub" '
+            f'href="{esc(b)}/digest/{esc(d["key"])}/{d["date"]}.epub" '
             f'type="application/epub+zip"/></entry>'
         )
     if not entries:
@@ -899,19 +942,18 @@ async def opds_feed(token: str, key: str, request: Request):
                 preview = " · ".join(p["title"] for p in subset[:4])
                 if count > 4:
                     preview += f" · +{count - 4} more"
-                for mode, label in (("full", "Digest · Images"), ("text", "Digest · Text")):
-                    sig = digest_signature([int(p["id"]) for p in subset], author_prefix, mode)
-                    entry_title = f"[{label}] {feed['name']} ({count} posts · {today})"
-                    entries.append(
-                        f"<entry><title>{esc(entry_title)}</title>"
-                        f"<id>urn:substack-digest:{esc(key)}:{mode}:{today}:{sig}</id>"
-                        f"<updated>{now_iso()}</updated>"
-                        f"<author><name>{esc(author_prefix + 'Substack Digest')}</name></author>"
-                        f"<summary>{esc(preview)}</summary>"
-                        f'<link rel="http://opds-spec.org/acquisition" '
-                        f'href="{esc(b)}/digest/{esc(key)}/{mode}/{today}.epub" '
-                        f'type="application/epub+zip"/></entry>'
-                    )
+                sig = digest_signature([int(p["id"]) for p in subset], author_prefix)
+                entry_title = f"Digest: {feed['name']} ({count} posts, {today})"
+                entries.append(
+                    f"<entry><title>{esc(entry_title)}</title>"
+                    f"<id>urn:substack-digest:{esc(key)}:{today}:{sig}</id>"
+                    f"<updated>{now_iso()}</updated>"
+                    f"<author><name>{esc(author_prefix + 'Substack Digest')}</name></author>"
+                    f"<summary>{esc(preview)}</summary>"
+                    f'<link rel="http://opds-spec.org/acquisition" '
+                    f'href="{esc(b)}/digest/{esc(key)}/{today}.epub" '
+                    f'type="application/epub+zip"/></entry>'
+                )
             for p in posts:
                 name = f"{p['id']}-{slugify(p['title'])}"
                 paid = " 🔒" if p["audience"] == "only_paid" else ""
@@ -937,13 +979,13 @@ async def opds_feed(token: str, key: str, request: Request):
     return atom(feed["name"], f"{b}/feed/{key}", f"{b}/", entries, nav=False)
 
 
-@app.get("/o/{token}/digest/{key}/{mode}/{date_str}.epub")
-async def opds_digest_dated(token: str, key: str, mode: str, date_str: str):
-    if mode not in ("full", "text") or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+@app.get("/o/{token}/digest/{key}/{date_str}.epub")
+async def opds_digest_dated(token: str, key: str, date_str: str):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
         raise HTTPException(404)
     u = _opds_user(token)
     safe_key = slugify(key)
-    filename = f"substack-{safe_key}-{date_str}.epub" if mode == "full" else f"substack-{safe_key}-{date_str}-text.epub"
+    filename = f"substack-{safe_key}-{date_str}.epub"
 
     if date_str == today_str():
         feed = find_feed(u["id"], key)
@@ -954,7 +996,7 @@ async def opds_digest_dated(token: str, key: str, mode: str, date_str: str):
             raise HTTPException(409, "No Substack connection")
         try:
             posts = await get_posts(u["id"], cookie, feed)
-            path = await ensure_digest(u, feed, posts, mode, date_str=date_str, cookie=cookie)
+            path = await ensure_digest(u, feed, posts, date_str=date_str, cookie=cookie, interactive=True)
         except HTTPException:
             raise
         except httpx.HTTPStatusError as ex:
@@ -963,7 +1005,7 @@ async def opds_digest_dated(token: str, key: str, mode: str, date_str: str):
             raise HTTPException(502, "Substack unreachable")
     else:
         store.purge_expired_digests(u["id"])
-        path = store.find_daily_digest(u["id"], key, mode, date_str)
+        path = store.find_daily_digest(u["id"], key, date_str)
         if not path:
             raise HTTPException(404, "Daily digest not found or expired")
 
@@ -971,13 +1013,13 @@ async def opds_digest_dated(token: str, key: str, mode: str, date_str: str):
         path,
         media_type="application/epub+zip",
         filename=filename,
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store, no-transform"},
     )
 
 
-@app.get("/o/{token}/digest/{key}/{mode}.epub")
-async def opds_digest(token: str, key: str, mode: str):
-    return await opds_digest_dated(token, key, mode, today_str())
+@app.get("/o/{token}/digest/{key}.epub")
+async def opds_digest(token: str, key: str):
+    return await opds_digest_dated(token, key, today_str())
 
 
 @app.get("/o/{token}/post/{name}.epub")
@@ -998,7 +1040,12 @@ async def opds_post(token: str, name: str):
             raise HTTPException(502, f"Substack responded with {ex.response.status_code}")
         except httpx.HTTPError:
             raise HTTPException(502, "Substack unreachable")
-    return FileResponse(path, media_type="application/epub+zip", filename=f"{name}.epub")
+    return FileResponse(
+        path,
+        media_type="application/epub+zip",
+        filename=f"{name}.epub",
+        headers={"Cache-Control": "no-transform"},
+    )
 
 
 @app.get("/o/{token}/debug/{key}")

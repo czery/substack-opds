@@ -118,7 +118,7 @@ def main():
     assert root.count("<entry>") == 5 and "Digests (Last 7 Days)" in root, root
     latest = c.get(f"/o/{opds}/feed/latest").text
     assert "42-ueber-aerger-oel.epub" in latest and "Testletter" in latest, latest
-    assert "[Digest · Images]" in latest and "[Digest · Text]" in latest, latest
+    assert "Digest: Latest" in latest and "[Digest · Text]" not in latest, latest
     paid = c.get(f"/o/{opds}/feed/paid").text
     assert "42-ueber-aerger-oel.epub" in paid and "🔒" in paid, paid
     saved = c.get(f"/o/{opds}/feed/saved").text
@@ -179,21 +179,16 @@ def main():
     assert im.mode == "L" and im.width <= 700
     print("EPUB ok:", len(r.content), "bytes,", im.size, im.mode)
 
-    # Daily multi-chapter digests (reuses cached post_42.json)
-    dfull = c.get(f"/o/{opds}/digest/latest/full.epub")
-    assert dfull.status_code == 200 and dfull.headers["content-type"] == "application/epub+zip"
-    zf_full = zipfile.ZipFile(io.BytesIO(dfull.content))
-    assert any(n.endswith("intro.xhtml") for n in zf_full.namelist())
-    assert any(n.endswith("ch_01_42.xhtml") for n in zf_full.namelist())
-    assert any(n.endswith("images/ch01_img1.jpg") for n in zf_full.namelist())
-    dtext = c.get(f"/o/{opds}/digest/latest/text.epub")
-    assert dtext.status_code == 200 and dtext.headers["content-type"] == "application/epub+zip"
-    zf_text = zipfile.ZipFile(io.BytesIO(dtext.content))
-    assert any(n.endswith("ch_01_42.xhtml") for n in zf_text.namelist())
-    assert not any(n.endswith(".jpg") for n in zf_text.namelist())
+    # Daily multi-chapter digest (with images, reuses cached post_42.json)
+    ddigest = c.get(f"/o/{opds}/digest/latest.epub")
+    assert ddigest.status_code == 200 and ddigest.headers["content-type"] == "application/epub+zip"
+    zf_digest = zipfile.ZipFile(io.BytesIO(ddigest.content))
+    assert any(n.endswith("intro.xhtml") for n in zf_digest.namelist())
+    assert any(n.endswith("ch_01_42.xhtml") for n in zf_digest.namelist())
+    assert any(n.endswith("images/ch01_img1.jpg") for n in zf_digest.namelist())
     digests_xml = c.get(f"/o/{opds}/digests").text
-    assert "[Digest · Images]" in digests_xml and "[Digest · Text]" in digests_xml, digests_xml
-    print("daily digests ok:", len(dfull.content), "bytes full,", len(dtext.content), "bytes text")
+    assert "Latest Digest (" in digests_xml and "[Digest · Text]" not in digests_xml, digests_xml
+    print("daily digest ok:", len(ddigest.content), "bytes")
 
     c.post("/prefix", data={"prefix": "Substack-"})
     assert "Substack-" in c.get("/").text

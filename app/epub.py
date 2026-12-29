@@ -219,22 +219,18 @@ async def build_digest_epub(
     feed_name: str,
     posts: list[dict],
     author_prefix: str = "",
-    include_images: bool = True,
     date_label: str = "",
+    include_images: bool = True,
 ) -> bytes:
     if not posts:
         raise ValueError("No posts to build digest")
 
-    mode = "full" if include_images else "text"
     ids = ",".join(str((post.get("post") or post).get("id") or "") for post in posts)
-    digest_id = hashlib.sha256(f"{feed_name}:{mode}:{ids}".encode("utf-8")).hexdigest()[:16]
+    digest_id = hashlib.sha256(f"{feed_name}:{include_images}:{ids}".encode("utf-8")).hexdigest()[:16]
 
-    label_parts = [p for p in (date_label,) if p]
-    suffix = " [Text]" if not include_images else ""
-    book_title = f"Substack {feed_name} Digest"
-    if label_parts:
-        book_title += f" ({' · '.join(label_parts)})"
-    book_title += suffix
+    book_title = f"{feed_name} Digest"
+    if date_label:
+        book_title += f" ({date_label})"
 
     book = epub.EpubBook()
     book.set_identifier(f"substack-digest-{digest_id}")
@@ -286,11 +282,10 @@ async def build_digest_epub(
     else:
         await render_all(None)
 
-    mode_label = "With images" if include_images else "Text-only (fast)"
     intro_ch = epub.EpubHtml(title="Contents", file_name="intro.xhtml", lang="en")
     intro_ch.content = (
         f"<h1>{html.escape(book_title)}</h1>"
-        f"<p>{len(chapter_items)} articles · {html.escape(mode_label)}</p>"
+        f"<p>{len(chapter_items)} articles</p>"
         f"<hr/><ol>{''.join(toc_rows)}</ol>"
     )
     book.add_item(intro_ch)

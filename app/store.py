@@ -21,7 +21,8 @@ DB = os.path.join(DATA, "app.db")
 DEFAULT_DIGEST_SIZE = 10
 MAX_DIGEST_SIZE = 30
 DIGEST_RETENTION_DAYS = max(1, int(os.environ.get("DIGEST_RETENTION_DAYS", "7")))
-_DIGEST_FILE_RE = re.compile(r"^digest_(.+)_(full|text)_(\d{4}-\d{2}-\d{2})_([a-zA-Z0-9_-]+)\.epub$")
+_LEGACY_DIGEST_FILE_RE = re.compile(r"^digest_.+_(full|text)_\d{4}-\d{2}-\d{2}_[a-zA-Z0-9_-]+\.epub$")
+_DIGEST_FILE_RE = re.compile(r"^digest_(.+)_(\d{4}-\d{2}-\d{2})_([a-zA-Z0-9_-]+)\.epub$")
 
 
 def _load_keys():
@@ -286,28 +287,29 @@ def _digest_cutoff_date(days: int = DIGEST_RETENTION_DAYS) -> date:
     return today - timedelta(days=max(1, int(days)) - 1)
 
 
-def _parse_digest_filename(name: str) -> tuple[str, str, str, str] | None:
+def _parse_digest_filename(name: str) -> tuple[str, str, str] | None:
+    if _LEGACY_DIGEST_FILE_RE.match(name):
+        return None
     m = _DIGEST_FILE_RE.match(name)
     if not m:
         return None
-    key, mode, date_str, sig = m.groups()
+    key, date_str, sig = m.groups()
     try:
         date.fromisoformat(date_str)
     except ValueError:
         return None
-    return key, mode, date_str, sig
+    return key, date_str, sig
 
 
-def digest_cache_path(uid: int, key: str, mode: str, date_str: str, sig: str) -> str:
-    safe_mode = _safe_key(mode)
+def digest_cache_path(uid: int, key: str, date_str: str, sig: str) -> str:
     safe_date = _safe_key(date_str)
     safe_sig = _safe_key(sig)
-    return os.path.join(cache_dir(uid), f"digest_{_safe_key(key)}_{safe_mode}_{safe_date}_{safe_sig}.epub")
+    return os.path.join(cache_dir(uid), f"digest_{_safe_key(key)}_{safe_date}_{safe_sig}.epub")
 
 
-def cleanup_old_digests(uid: int, key: str, mode: str, date_str: str, keep_path: str):
+def cleanup_old_digests(uid: int, key: str, date_str: str, keep_path: str):
     d = cache_dir(uid)
-    prefix = f"digest_{_safe_key(key)}_{_safe_key(mode)}_{_safe_key(date_str)}_"
+    prefix = f"digest_{_safe_key(key)}_{_safe_key(date_str)}_"
     keep_name = os.path.basename(keep_path)
     for f in os.listdir(d):
         if f.startswith(prefix) and f.endswith(".epub") and f != keep_name:
@@ -336,10 +338,16 @@ def purge_expired_digests(uid: int | None = None, days: int = DIGEST_RETENTION_D
         except OSError:
             continue
         for f in files:
+            if _LEGACY_DIGEST_FILE_RE.match(f):
+                try:
+                    os.remove(os.path.join(d, f))
+                except OSError:
+                    pass
+                continue
             parsed = _parse_digest_filename(f)
             if not parsed:
                 continue
-            _, _, date_str, _ = parsed
+            _, date_str, _ = parsed
             if date.fromisoformat(date_str) < cutoff:
                 try:
                     os.remove(os.path.join(d, f))
@@ -355,7 +363,7 @@ def list_daily_digests(uid: int, days: int = DIGEST_RETENTION_DAYS) -> list[dict
         parsed = _parse_digest_filename(f)
         if not parsed:
             continue
-        key, mode, date_str, sig = parsed
+        key, date_str, sig = parsed
         if date.fromisoformat(date_str) < cutoff:
             continue
         p = os.path.join(d, f)
@@ -365,7 +373,6 @@ def list_daily_digests(uid: int, days: int = DIGEST_RETENTION_DAYS) -> list[dict
             continue
         out.append({
             "key": key,
-            "mode": mode,
             "date": date_str,
             "sig": sig,
             "path": p,
@@ -373,14 +380,13 @@ def list_daily_digests(uid: int, days: int = DIGEST_RETENTION_DAYS) -> list[dict
             "mtime": st.st_mtime,
         })
     out.sort(key=lambda item: (item["date"], item["mtime"]), reverse=True)
-    # Keep newest entry first within each day, with Images before Text
-    out.sort(key=lambda item: (item["date"], 1 if item["mode"] == "full" else 0, item["key"]), reverse=True)
+    out.sort(key=lambda item: (item["date"], item["key"]), reverse=True)
     return out
 
 
-def find_daily_digest(uid: int, key: str, mode: str, date_str: str) -> str | None:
+def find_daily_digest(uid: int, key: str, date_str: str) -> str | None:
     d = cache_dir(uid)
-    prefix = f"digest_{_safe_key(key)}_{_safe_key(mode)}_{_safe_key(date_str)}_"
+    prefix = f"digest_{_safe_key(key)}_{_safe_key(date_str)}_"
     matches: list[tuple[float, str]] = []
     for f in os.listdir(d):
         if f.startswith(prefix) and f.endswith(".epub"):
